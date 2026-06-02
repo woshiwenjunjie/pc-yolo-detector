@@ -1,0 +1,12 @@
+streamlit>=1.26.0
+ultralytics>=8.0.173
+opencv-python-headless>=4.8.0
+Pillow>=9.5.0
+numpy>=1.24.0
+pyserial>=3.5
+fastapi>=0.104.0
+uvicorn>=0.24.0
+pydantic>=2.5.0
+zeroconf>=0.131.0
+python-multipart>=0.0.6
+requests>=2.31.0

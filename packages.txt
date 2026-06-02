@@ -1,0 +1,4 @@
+# Linux (Ubuntu/Debian) 系统依赖 — Windows 用户忽略此文件
+freeglut3-dev
+libgtk2.0-dev
+libgl1-mesa-glx

@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>摄像头实时检测</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: 'Fira Sans', -apple-system, sans-serif; background: #F0FDF4; color: #14532D; padding: 12px; }
+  
+  .header { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+  .header h2 { font-size: 1.1rem; font-weight: 600; }
+  .badge { font-size: .7rem; padding: 2px 8px; border-radius: 999px; background: #DCFCE7; color: #15803D; }
+  .badge.off { background: #FEE2E2; color: #DC2626; }
+  .fps { margin-left: auto; font-size: .8rem; font-weight: 500; }
+  
+  #canvas-wrap { position: relative; width: 100%; background: #000; border-radius: 12px; overflow: hidden; aspect-ratio: 4/3; display: flex; align-items: center; justify-content: center; }
+  #canvas-wrap canvas { width: 100%; height: 100%; display: block; }
+  #placeholder { color: #888; font-size: .9rem; text-align: center; padding: 40px; }
+  #placeholder .icon { font-size: 2.5rem; margin-bottom: 8px; }
+  
+  .controls { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+  .control-group { display: flex; align-items: center; gap: 8px; }
+  .control-group label { font-size: .78rem; color: #6B7280; white-space: nowrap; }
+  
+  input[type="range"] { width: 120px; accent-color: #15803D; }
+  .val { font-size: .78rem; font-weight: 600; min-width: 30px; }
+  
+  .skip-group { display: flex; gap: 4px; }
+  .skip-btn { padding: 3px 10px; font-size: .72rem; border: 1px solid #D1D5DB; border-radius: 6px; background: #FFF; cursor: pointer; color: #374151; transition: all .15s; }
+  .skip-btn.active { background: #15803D; color: #FFF; border-color: #15803D; }
+  .skip-btn:hover:not(.active) { background: #F0FDF4; }
+  
+  .stats { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .stat-item { font-size: .78rem; padding: 3px 10px; background: #DCFCE7; border-radius: 6px; display: flex; align-items: center; gap: 4px; }
+  .stat-item .count { font-weight: 700; color: #15803D; }
+  .stat-item.empty { background: #F3F4F6; color: #9CA3AF; }
+  
+  .error-msg { margin-top: 8px; padding: 6px 12px; background: #FEE2E2; border-radius: 6px; font-size: .78rem; color: #DC2626; display: none; }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <h2>📷 实时检测</h2>
+  <span class="badge" id="statusBadge">● 等待连接</span>
+  <span class="fps" id="fpsDisplay">— FPS</span>
+</div>
+
+<div id="canvas-wrap">
+  <div id="placeholder">
+    <div class="icon">📷</div>
+    <div>摄像头未启动</div>
+    <div style="font-size:.72rem;color:#aaa;margin-top:4px;">请点击左侧"打开摄像头"按钮</div>
+  </div>
+  <canvas id="feed" style="display:none;"></canvas>
+</div>
+
+<div class="controls">
+  <div class="control-group">
+    <label>置信度</label>
+    <input type="range" id="confidenceSlider" min="5" max="95" value="40">
+    <span class="val" id="confidenceVal">0.40</span>
+  </div>
+  <div class="control-group">
+    <label>跳帧</label>
+    <div class="skip-group">
+      <button class="skip-btn" data-skip="1">每帧</button>
+      <button class="skip-btn active" data-skip="2">隔帧</button>
+      <button class="skip-btn" data-skip="3">每三帧</button>
+    </div>
+  </div>
+</div>
+
+<div class="stats" id="statsContainer"></div>
+<div class="error-msg" id="errorMsg"></div>
+
+<script>
+(function() {
+  const canvas = document.getElementById('feed');
+  const ctx = canvas.getContext('2d');
+  const placeholder = document.getElementById('placeholder');
+  const statusBadge = document.getElementById('statusBadge');
+  const fpsDisplay = document.getElementById('fpsDisplay');
+  const confSlider = document.getElementById('confidenceSlider');
+  const confVal = document.getElementById('confidenceVal');
+  const statsContainer = document.getElementById('statsContainer');
+  const errorMsg = document.getElementById('errorMsg');
+  const skipBtns = document.querySelectorAll('.skip-btn');
+
+  let ws = null;
+  let reconnectTimer = null;
+  let currentSkip = 2;
+
+  // ── 跳帧按钮 ──
+  skipBtns.forEach(btn => {
+    btn.addEventListener('click', function() {
+      skipBtns.forEach(b => b.classList.remove('active'));
+      this.classList.add('active');
+      currentSkip = parseInt(this.dataset.skip);
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({action: 'config', skip: currentSkip}));
+      }
+    });
+  });
+
+  // ── 置信度滑块 ──
+  confSlider.addEventListener('input', function() {
+    const val = parseInt(this.value) / 100;
+    confVal.textContent = val.toFixed(2);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({action: 'config', confidence: val}));
+    }
+  });
+
+  // ── WebSocket 连接 ──
+  function connectWS() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const host = location.hostname || '127.0.0.1';
+    const url = protocol + '//' + host + ':8765/camera/ws';
+
+    statusBadge.textContent = '● 连接中...';
+    statusBadge.className = 'badge off';
+
+    try {
+      ws = new WebSocket(url);
+    } catch (e) {
+      showError('WebSocket 连接失败: ' + e.message);
+      scheduleReconnect();
+      return;
+    }
+
+    ws.onopen = function() {
+      statusBadge.textContent = '● 已连接';
+      statusBadge.className = 'badge';
+      hideError();
+    };
+
+    ws.onmessage = function(event) {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === 'frame') {
+          renderFrame(msg);
+        } else if (msg.type === 'heartbeat') {
+          fpsDisplay.textContent = msg.fps.toFixed(1) + ' FPS';
+          statusBadge.textContent = msg.running ? '● 检测中' : '● 已连接';
+          statusBadge.className = msg.running ? 'badge' : 'badge off';
+        }
+      } catch (e) {
+        // ignore parse errors
+      }
+    };
+
+    ws.onclose = function() {
+      statusBadge.textContent = '● 已断开';
+      statusBadge.className = 'badge off';
+      scheduleReconnect();
+    };
+
+    ws.onerror = function() {
+      showError('WebSocket 连接异常');
+    };
+  }
+
+  function scheduleReconnect() {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(function() {
+      connectWS();
+    }, 2000);
+  }
+
+  // ── 渲染帧 ──
+  let pendingFrame = null;
+  let animating = false;
+
+  function renderFrame(msg) {
+    pendingFrame = msg;
+    if (!animating) {
+      animating = true;
+      requestAnimationFrame(drawFrame);
+    }
+  }
+
+  function drawFrame() {
+    animating = false;
+    if (!pendingFrame) return;
+    const msg = pendingFrame;
+    pendingFrame = null;
+
+    placeholder.style.display = 'none';
+    canvas.style.display = 'block';
+
+    const img = new Image();
+    img.onload = function() {
+      canvas.width = img.naturalWidth || msg.res_w || 640;
+      canvas.height = img.naturalHeight || msg.res_h || 480;
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    };
+    img.src = 'data:image/jpeg;base64,' + msg.image_b64;
+
+    fpsDisplay.textContent = (msg.fps || 0).toFixed(1) + ' FPS';
+    statusBadge.textContent = msg.running ? '● 检测中' : '● 已连接';
+    statusBadge.className = msg.running ? 'badge' : 'badge off';
+    confSlider.value = Math.round((msg.confidence || 0.4) * 100);
+    confVal.textContent = (msg.confidence || 0.4).toFixed(2);
+
+    // 更新检测统计（emoji/cn 优先匹配已知模型，未知标签显示原始英文）
+    const counts = msg.counts || {};
+    const fallbackEmoji = '🔍';
+    const emojiMap = {
+      "flower":"🌸","chili":"🌶️","bell_pepper":"🫑","immature":"🟢","pedicle":"🌱",
+      "Disease":"🧬","Physical Damage":"💥","Ripe":"✅","Rot":"🧫","Unripe":"🟢"
+    };
+    const cnMap = {
+      "flower":"花","chili":"青椒","bell_pepper":"甜椒","immature":"未熟果","pedicle":"果柄",
+      "Disease":"病害","Physical Damage":"机械损伤","Ripe":"成熟","Rot":"腐烂","Unripe":"未熟"
+    };
+    let html = '';
+    const entries = Object.entries(counts);
+    if (entries.length === 0) {
+      html = '<span class="stat-item empty">未检测到目标</span>';
+    } else {
+      for (const [label, cnt] of entries) {
+        const emoji = emojiMap[label] || fallbackEmoji;
+        const cn = cnMap[label] || label;
+        html += `<span class="stat-item">${emoji} ${cn} <span class="count">×${cnt}</span></span>`;
+      }
+    }
+    statsContainer.innerHTML = html;
+  }
+
+  function showError(msg) {
+    errorMsg.textContent = msg;
+    errorMsg.style.display = 'block';
+  }
+
+  function hideError() {
+    errorMsg.style.display = 'none';
+  }
+
+  // ── 初始化 ──
+  connectWS();
+})();
+</script>
+</body>
+</html>
